@@ -11,12 +11,26 @@ from patent_rag_vault.turn_rewriter.contracts import (
     RewrittenQuery,
 )
 
-PATENT_NO_RE = re.compile(r"(?<![A-Za-z0-9])(?:CN|US|EP|JP|WO)\d{6,14}(?:\.\d|[A-Z]\d?)?(?![A-Za-z0-9])")
+PATENT_NO_RE = re.compile(
+    r"(?<![A-Za-z0-9\-_])(?:CN|US|EP|JP|WO)\d{6,14}(?:\.\d|[A-Z]\d?)?(?![A-Za-z0-9\-_])"
+)
 IPC_CODE_RE = re.compile(r"(?<![A-Za-z0-9])[A-H]\d{2}[A-Z](?:\d{1,3}/\d{2,4})?(?![A-Za-z0-9])")
 FORMULA_RE = re.compile(
     r"(?:α-)?(?:[A-Z][a-z]?(?:[₀-₉0-9]+(?:\.[₀-₉0-9]+)?|[⁺⁻⁰-⁹]+)?){2,}(?:·[A-Z][a-z]?[₀-₉0-9]*)*"
 )
 CLAIM_REF_RE = re.compile(r"(?:权利要求\s*\d+|具体实施例\s*\d+|实施例\s*\d+|Claim\s+\d+)")
+
+
+def extract_patent_numbers(text: str) -> tuple[str, ...]:
+    """Return the de-duplicated, order-preserving patent application numbers found in text."""
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for match in PATENT_NO_RE.finditer(text):
+        value = match.group(0)
+        if value not in seen:
+            seen.add(value)
+            ordered.append(value)
+    return tuple(ordered)
 
 DOMAIN_ENTITY_PATTERNS: tuple[tuple[str, str], ...] = (
     ("高镍三元正极材料", "MATERIAL"),
@@ -169,15 +183,20 @@ def rewrite_dialogue_turn(
         )
         used_mentions.add(mention)
 
-    # Carry forward patent number anchor if dialogue established one and query omitted it.
-    patent_anchors = [item for item in history_entities if item[0] == "PATENT_NO"]
-    if patent_anchors and bindings:
-        patent_anchors.sort(key=lambda item: (-item[2], item[1]))
-        anchor_no = patent_anchors[0][1]
-        if anchor_no not in rewritten:
-            rewritten = f"{anchor_no} {rewritten}"
+    # Patent anchors are split by provenance but never auto-injected into the rewritten text:
+    # the rag_tribunal anchor guard re-validates every historical anchor against live ACL and
+    # edition state before it may influence retrieval, preventing stale/invisible anchor leakage.
+    historical_patent_anchors: list[str] = []
+    seen_history_anchors: set[str] = set()
+    for item in history_entities:
+        if item[0] == "PATENT_NO" and item[1] not in seen_history_anchors:
+            seen_history_anchors.add(item[1])
+            historical_patent_anchors.append(item[1])
 
-    current_entities = extract_turn_entities(rewritten, len(recent_history))
+    current_entities = extract_turn_entities(original, len(recent_history))
+    explicit_patent_anchors = tuple(
+        ent_text for ent_kind, ent_text, _ in current_entities if ent_kind == "PATENT_NO"
+    )
     topic_set = sorted({ent_text for _, ent_text, _ in current_entities})
     ipc_hints = infer_ipc_hints(rewritten) if enable_ipc_expansion else ()
 
@@ -194,4 +213,6 @@ def rewrite_dialogue_turn(
         extracted_topics=tuple(topic_set),
         inferred_ipc_hints=ipc_hints,
         coreference_applied=bool(bindings),
+        explicit_patent_anchors=explicit_patent_anchors,
+        historical_patent_anchors=tuple(historical_patent_anchors),
     )

@@ -79,6 +79,9 @@ def build_audit_summary(
             acl_epoch=acl_epoch,
             version_epoch=version_epoch,
             offset_verification_rate=0.0,
+            anchor_resolved_count=0,
+            anchor_dismissed_count=0,
+            anchor_case_number_request_count=0,
         )
 
     grounded = 0
@@ -88,6 +91,9 @@ def build_audit_summary(
     acl_denials = 0
     verified_citations = 0
     total_citations = 0
+    anchor_resolved = 0
+    anchor_dismissed = 0
+    anchor_case_requests = 0
 
     for row in receipt_rows:
         answer_status = str(row.get("answer_status", ""))
@@ -102,6 +108,16 @@ def build_audit_summary(
             cache_hits += 1
         elif cache_status == "STALE_REJECTED":
             stale_rejected += 1
+
+        resolved_anchors = payload.get("resolved_anchors") or []
+        dismissed_anchors = payload.get("dismissed_anchors") or []
+        anchor_resolved += len(resolved_anchors)
+        anchor_dismissed += len(dismissed_anchors)
+        if str(payload.get("anchor_status", "")) in {
+            "ANCHOR_UNRESOLVED",
+            "ANCHOR_PARTIALLY_RESOLVED",
+        } or answer_status.endswith("NEEDS_CASE_NUMBER"):
+            anchor_case_requests += 1
 
         blocked = row.get("blocked_docs") or []
         acl_denials += len(blocked)
@@ -128,4 +144,7 @@ def build_audit_summary(
         acl_epoch=acl_epoch,
         version_epoch=version_epoch,
         offset_verification_rate=offset_rate,
+        anchor_resolved_count=anchor_resolved,
+        anchor_dismissed_count=anchor_dismissed,
+        anchor_case_number_request_count=anchor_case_requests,
     )

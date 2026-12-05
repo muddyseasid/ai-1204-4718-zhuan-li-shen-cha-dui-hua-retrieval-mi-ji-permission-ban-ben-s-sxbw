@@ -48,6 +48,7 @@ class HybridSearchRequest:
     as_of: str
     ipc_hints: tuple[str, ...] = field(default_factory=tuple)
     use_cache: bool = True
+    scope_doc_ids: tuple[str, ...] = field(default_factory=tuple)
 
 
 @dataclass(frozen=True)

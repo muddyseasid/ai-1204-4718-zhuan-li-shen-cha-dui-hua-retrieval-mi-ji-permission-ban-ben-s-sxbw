@@ -6,13 +6,17 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from patent_rag_vault.acl_pre_filter.service import AclPreFilterService
+from patent_rag_vault.acl_pre_filter.contracts import AclFilterDecision
 from patent_rag_vault.citation_grounder.contracts import CalibrationPair, GroundingPolicy
 from patent_rag_vault.citation_grounder.service import CitationGrounderService
 from patent_rag_vault.clause_chunker.service import ClauseChunkerService
 from patent_rag_vault.core.vault_db import VaultDB, load_policy_config
 from patent_rag_vault.hybrid_locator.contracts import HybridSearchConfig, HybridSearchRequest
 from patent_rag_vault.hybrid_locator.service import HybridLocatorService
+from patent_rag_vault.rag_tribunal.anchor_guard import AnchorGuard
 from patent_rag_vault.rag_tribunal.contracts import (
+    ANCHOR_DISPOSITION_DISCARDED,
+    AnchorGuardDecision,
     PropagationActionReport,
     TribunalAuditSummary,
     TribunalQueryRequest,
@@ -23,8 +27,9 @@ from patent_rag_vault.rag_tribunal.docket import (
     compute_receipt_id,
     extract_comparable_signature,
 )
-from patent_rag_vault.turn_rewriter.contracts import RewriteRequest
+from patent_rag_vault.turn_rewriter.contracts import RewriteRequest, RewrittenQuery
 from patent_rag_vault.turn_rewriter.service import TurnRewriterService
+from patent_rag_vault.version_invalidator.contracts import ActiveEditionSnapshot
 from patent_rag_vault.version_invalidator.service import VersionInvalidatorService
 
 
@@ -48,6 +53,11 @@ class RagTribunalService:
         self.version_invalidator = version_invalidator
         self.hybrid_locator = hybrid_locator
         self.citation_grounder = citation_grounder
+        self.anchor_guard = AnchorGuard(
+            vault_db=vault_db,
+            acl_service=acl_filter,
+            version_service=version_invalidator,
+        )
 
     @classmethod
     def from_vault_and_policy(
@@ -135,15 +145,39 @@ class RagTribunalService:
             permitted_doc_ids=acl_decision.permitted_doc_ids,
             as_of=request.as_of,
         )
+        acl_epoch, version_epoch = self.vault_db.get_epochs()
+
+        # Re-validate every dialogue patent/version anchor against live ACL + edition state.
+        # Invisible anchors are stripped from the retrieval prompt and never substituted.
+        anchor_decision = self.anchor_guard.evaluate(
+            rewritten=rewritten,
+            as_of=request.as_of,
+            acl_epoch=acl_epoch,
+            version_epoch=version_epoch,
+            permitted_doc_ids=acl_decision.permitted_doc_ids,
+        )
+
+        # If the turn cannot be locked onto any viewable current object, demand a case number
+        # and return an empty-citation refusal without leaking invisible content.
+        if anchor_decision.requires_case_number and not anchor_decision.resolved_anchors:
+            return self._build_anchor_refusal_receipt(
+                request=request,
+                rewritten=rewritten,
+                anchor_decision=anchor_decision,
+                acl_decision=acl_decision,
+                edition_snapshot=edition_snapshot,
+                persist_receipt=persist_receipt,
+            )
 
         search_result = self.hybrid_locator.locate_single(
             HybridSearchRequest(
                 examiner_id=request.examiner_id,
-                query_text=rewritten.rewritten_query,
+                query_text=anchor_decision.sanitized_query,
                 query_digest=rewritten.query_digest,
                 as_of=request.as_of,
                 ipc_hints=rewritten.inferred_ipc_hints,
                 use_cache=request.use_cache,
+                scope_doc_ids=anchor_decision.scope_doc_ids,
             )
         )
 
@@ -165,6 +199,14 @@ class RagTribunalService:
             as_of=request.as_of,
         )
 
+        answer_text = grounded.answer_text
+        refusal_reason = grounded.refusal_reason
+        answer_status = grounded.answer_status
+        # Surface an explicit-anchor warning even when another anchor still produced evidence.
+        if anchor_decision.requires_case_number and anchor_decision.resolved_anchors:
+            answer_text = f"{anchor_decision.refusal_message}\n\n{answer_text}"
+            refusal_reason = anchor_decision.refusal_message
+
         receipt = TribunalReceipt(
             receipt_id=receipt_id,
             session_id=request.session_id,
@@ -172,14 +214,14 @@ class RagTribunalService:
             turn_index=request.turn_index,
             as_of=request.as_of,
             original_query=rewritten.original_query,
-            rewritten_query=rewritten.rewritten_query,
+            rewritten_query=anchor_decision.sanitized_query,
             coreference_applied=rewritten.coreference_applied,
             acl_status=acl_decision.status_code,
             retrieval_status=search_result.status_code,
             cache_status=search_result.cache_status,
-            answer_status=grounded.answer_status,
-            answer_text=grounded.answer_text,
-            refusal_reason=grounded.refusal_reason,
+            answer_status=answer_status,
+            answer_text=answer_text,
+            refusal_reason=refusal_reason,
             acl_epoch=search_result.acl_epoch,
             version_epoch=search_result.version_epoch,
             raw_confidence=grounded.raw_confidence,
@@ -190,23 +232,113 @@ class RagTribunalService:
             hits=tuple(hit.to_dict() for hit in search_result.hits),
             denied_docs=tuple(rec.to_dict() for rec in acl_decision.denied_records),
             blocked_editions=tuple(blk.to_dict() for blk in edition_snapshot.blocked_editions),
+            anchor_status=anchor_decision.status_code,
+            resolved_anchors=tuple(a.to_dict() for a in anchor_decision.resolved_anchors),
+            dismissed_anchors=tuple(d.to_dict() for d in anchor_decision.dismissal_records),
         )
 
         if persist_receipt:
-            self.vault_db.save_tribunal_receipt(
-                receipt_id=receipt.receipt_id,
-                session_id=receipt.session_id,
-                examiner_id=receipt.examiner_id,
-                turn_index=receipt.turn_index,
-                rewritten_query=receipt.rewritten_query,
-                status_code=receipt.retrieval_status,
-                answer_status=receipt.answer_status,
-                acl_epoch=receipt.acl_epoch,
-                version_epoch=receipt.version_epoch,
-                citations=list(receipt.citations),
-                blocked_docs=list(receipt.denied_docs),
-                payload=receipt.to_dict(),
+            self._persist_receipt(receipt)
+        self._persist_anchor_dismissals(request, anchor_decision, receipt.receipt_id)
+        return receipt
+
+    def _persist_anchor_dismissals(
+        self,
+        request: TribunalQueryRequest,
+        anchor_decision: AnchorGuardDecision,
+        receipt_id: str,
+    ) -> None:
+        """Write every discarded anchor, with live permission and version state, to the ledger."""
+        acl_epoch, version_epoch = self.vault_db.get_epochs()
+        for record in anchor_decision.dismissal_records:
+            if record.disposition != ANCHOR_DISPOSITION_DISCARDED:
+                continue
+            self.vault_db.record_anchor_dismissal(
+                receipt_id=receipt_id,
+                session_id=request.session_id,
+                examiner_id=request.examiner_id,
+                anchor_application_no=record.anchor_application_no,
+                anchor_origin=record.anchor_origin,
+                resolved_doc_id=record.resolved_doc_id,
+                disposition=record.disposition,
+                reason_code=record.reason_code,
+                reason_detail=record.reason_detail,
+                acl_epoch=acl_epoch,
+                version_epoch=version_epoch,
+                lock_version=record.lock_version,
+                edition_status=record.edition_status,
             )
+
+    def _persist_receipt(self, receipt: TribunalReceipt) -> None:
+        self.vault_db.save_tribunal_receipt(
+            receipt_id=receipt.receipt_id,
+            session_id=receipt.session_id,
+            examiner_id=receipt.examiner_id,
+            turn_index=receipt.turn_index,
+            rewritten_query=receipt.rewritten_query,
+            status_code=receipt.retrieval_status,
+            answer_status=receipt.answer_status,
+            acl_epoch=receipt.acl_epoch,
+            version_epoch=receipt.version_epoch,
+            citations=list(receipt.citations),
+            blocked_docs=list(receipt.denied_docs),
+            payload=receipt.to_dict(),
+        )
+
+    def _build_anchor_refusal_receipt(
+        self,
+        request: TribunalQueryRequest,
+        rewritten: RewrittenQuery,
+        anchor_decision: AnchorGuardDecision,
+        acl_decision: AclFilterDecision,
+        edition_snapshot: ActiveEditionSnapshot,
+        persist_receipt: bool,
+    ) -> TribunalReceipt:
+        """Construct a deterministic empty-citation refusal that demands a fresh case number."""
+        acl_epoch, version_epoch = self.vault_db.get_epochs()
+        receipt_id = compute_receipt_id(
+            session_id=request.session_id,
+            examiner_id=request.examiner_id,
+            turn_index=request.turn_index,
+            query_digest=getattr(rewritten, "query_digest"),
+            acl_epoch=acl_epoch,
+            version_epoch=version_epoch,
+            as_of=request.as_of,
+        )
+        receipt = TribunalReceipt(
+            receipt_id=receipt_id,
+            session_id=request.session_id,
+            examiner_id=request.examiner_id,
+            turn_index=request.turn_index,
+            as_of=request.as_of,
+            original_query=getattr(rewritten, "original_query"),
+            rewritten_query=anchor_decision.sanitized_query,
+            coreference_applied=getattr(rewritten, "coreference_applied"),
+            acl_status=getattr(acl_decision, "status_code"),
+            retrieval_status="ANCHOR_NOT_RESOLVABLE",
+            cache_status="BYPASSED_ANCHOR_REFUSAL",
+            answer_status=anchor_decision.refusal_status,
+            answer_text=anchor_decision.refusal_message,
+            refusal_reason=anchor_decision.refusal_message,
+            acl_epoch=acl_epoch,
+            version_epoch=version_epoch,
+            raw_confidence=0.0,
+            calibrated_confidence=0.0,
+            term_coverage=0.0,
+            all_offsets_verified=True,
+            citations=(),
+            hits=(),
+            denied_docs=tuple(rec.to_dict() for rec in getattr(acl_decision, "denied_records")),
+            blocked_editions=tuple(
+                blk.to_dict() for blk in getattr(edition_snapshot, "blocked_editions")
+            ),
+            anchor_status=anchor_decision.status_code,
+            resolved_anchors=(),
+            dismissed_anchors=tuple(d.to_dict() for d in anchor_decision.dismissal_records),
+        )
+        if persist_receipt:
+            self._persist_receipt(receipt)
+        self._persist_anchor_dismissals(request, anchor_decision, receipt.receipt_id)
         return receipt
 
     def examine_batch(

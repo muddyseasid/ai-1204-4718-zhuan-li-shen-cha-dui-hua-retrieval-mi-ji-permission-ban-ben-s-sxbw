@@ -17,8 +17,8 @@ class TestTurnRewriter(unittest.TestCase):
     def setUp(self) -> None:
         self.service = TurnRewriterService(max_history_turns=6, enable_ipc_expansion=True)
 
-    def test_resolves_material_anaphora_and_carries_patent_anchor(self) -> None:
-        """Demonstratives referencing a prior chemical material resolve deterministically."""
+    def test_resolves_material_anaphora_and_exposes_patent_anchor_without_injection(self) -> None:
+        """Demonstratives resolve deterministically; historical patent anchor is exposed but not injected."""
         req = RewriteRequest(
             session_id="S-01",
             examiner_id="EXM-CHEM-01",
@@ -33,8 +33,27 @@ class TestTurnRewriter(unittest.TestCase):
         result = self.service.rewrite_single(req)
         self.assertTrue(result.coreference_applied)
         self.assertIn("LiNi₀.₈Co₀.₁Mn₀.₁O₂", result.rewritten_query)
-        self.assertIn("CN202410088123.4", result.rewritten_query)
+        # Historical anchor is surfaced structurally for the tribunal anchor guard, but never
+        # auto-injected into the rewritten query (live ACL/edition validation happens downstream).
+        self.assertNotIn("CN202410088123.4", result.rewritten_query)
+        self.assertEqual(result.historical_patent_anchors, ("CN202410088123.4",))
+        self.assertEqual(result.explicit_patent_anchors, ())
         self.assertIn("H01M", result.inferred_ipc_hints)
+
+    def test_explicit_patent_number_in_current_query_is_classified_as_explicit_anchor(self) -> None:
+        """Patent numbers stated in the current question are explicit anchors and stay in text."""
+        req = RewriteRequest(
+            session_id="S-01B",
+            examiner_id="EXM-CHEM-01",
+            history=(
+                DialogueTurn("examiner", "核查专利CN202410088123.4的包覆方案。"),
+            ),
+            current_query="CN202410154290.8的硫化物固态电解质离子电导率是多少？",
+        )
+        result = self.service.rewrite_single(req)
+        self.assertIn("CN202410154290.8", result.rewritten_query)
+        self.assertEqual(result.explicit_patent_anchors, ("CN202410154290.8",))
+        self.assertEqual(result.historical_patent_anchors, ("CN202410088123.4",))
 
     def test_resolves_device_and_claim_references(self) -> None:
         """Device and claim coreference terms resolve to most recent dialogue turn."""

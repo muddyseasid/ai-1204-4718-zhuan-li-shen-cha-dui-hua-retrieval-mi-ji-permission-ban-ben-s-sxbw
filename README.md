@@ -12,7 +12,7 @@
 - `src/patent_rag_vault/hybrid_locator/`：BM25 权利要求词法检索与技术特征稀疏向量余弦相似度双路混合检索，采用尺度不变的 RRF + 经验分位数融合与空结果安全状态码，并在命中缓存前校验 SQLite `acl_epoch` / `version_epoch`。
 - `src/patent_rag_vault/version_invalidator/`：专利公开版与实质审查修订版的半开生效时间窗 `[effective_from, effective_until)` 重叠检测、乐观锁修订提交、撤回/失效版本实时拦截及缓存自动作废。
 - `src/patent_rag_vault/citation_grounder/`：证据支撑度温度缩放校准（降低 ECE 与 NLL）、逐句原文字符级 Offset 对齐核验以及无依据/分布外问题显式拒答。
-- `src/patent_rag_vault/rag_tribunal/`：全链路审查对话编排、版本与权限拦截台账持久化及合规审计汇总。
+- `src/patent_rag_vault/rag_tribunal/`：全链路审查对话编排、对话专利/版本锚点实时权限与版本核验（撤回/降权后旧锚点失效、禁止外泄与邻案顶替、落不回可查阅对象即要求补充案号并空引文）、版本与权限拦截台账持久化及合规审计汇总。
 
 ## 快速运行（无需安装第三方依赖）
 
@@ -34,9 +34,10 @@ PYTHONPATH=src python3 -m patent_rag_vault.server --host 127.0.0.1 --port 8000
 
 - `demo`：使用样例语料执行多轮指代消解、温度缩放校准、Batch Invariance 校验、缓存命中、版本失效与 ACL 撤回传播演示。
 - `degraded`：执行越权查询、停权审查员、分布外提问、未生效时间窗查询、时间窗重叠注册冲突与陈旧乐观锁冲突演示。
-- `ask --examiner <ID> --query <TEXT>`：提交单轮或多轮审查问题并落库台账。
+- `ask --examiner <ID> --query <TEXT>`：提交单轮或多轮审查问题并落库台账；多轮历史专利锚点在检索前经实时 ACL/版本核验，失效即要求补充案号并返回空引文。
 - `invalidate-edition --edition-id <ID> --expected-lock-version <V>`：乐观锁作废指定专利修订版并清空陈旧检索缓存。
 - `revoke-acl --examiner-id <ID> --expected-lock-version <V>`：乐观锁撤回审查员权限并递增 `acl_epoch`。
+- `anchor-ledger [--session <ID>]`：查看被舍弃的对话专利/版本锚点流水及其当时权限与版本状态。
 - `audit`：输出台账合规统计与版本/权限墓碑记录。
 
 ## 容器部署

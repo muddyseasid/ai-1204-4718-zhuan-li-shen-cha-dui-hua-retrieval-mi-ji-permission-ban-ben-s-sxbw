@@ -257,6 +257,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_aud.add_argument("--db", default="data/patent_vault.sqlite3", help="SQLite database file path")
     p_aud.add_argument("--limit", type=int, default=50, help="Maximum receipts to summarize")
 
+    p_anchor = sub.add_parser(
+        "anchor-ledger",
+        help="List discarded dialogue anchors and their live ACL/version state",
+    )
+    p_anchor.add_argument("--db", default="data/patent_vault.sqlite3", help="SQLite database file path")
+    p_anchor.add_argument("--session", default=None, help="Optional session_id filter")
+
     return parser
 
 
@@ -321,6 +328,16 @@ def main(argv: list[str] | None = None) -> int:
             payload = {
                 "audit_summary": tribunal.audit_docket(limit=args.limit).to_dict(),
                 "tombstones": tribunal.vault_db.list_tombstones(),
+                "anchor_dismissals": tribunal.vault_db.list_anchor_dismissals(),
+            }
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.command == "anchor-ledger":
+            payload = {
+                "anchor_dismissals": tribunal.vault_db.list_anchor_dismissals(
+                    session_id=args.session,
+                )
             }
             print(json.dumps(payload, ensure_ascii=False, indent=2))
             return 0

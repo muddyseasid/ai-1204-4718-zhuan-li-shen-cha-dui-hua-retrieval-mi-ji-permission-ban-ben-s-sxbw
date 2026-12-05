@@ -64,6 +64,8 @@ class RewrittenQuery:
     extracted_topics: tuple[str, ...] = field(default_factory=tuple)
     inferred_ipc_hints: tuple[str, ...] = field(default_factory=tuple)
     coreference_applied: bool = False
+    explicit_patent_anchors: tuple[str, ...] = field(default_factory=tuple)
+    historical_patent_anchors: tuple[str, ...] = field(default_factory=tuple)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -76,6 +78,8 @@ class RewrittenQuery:
             "extracted_topics": list(self.extracted_topics),
             "inferred_ipc_hints": list(self.inferred_ipc_hints),
             "coreference_applied": self.coreference_applied,
+            "explicit_patent_anchors": list(self.explicit_patent_anchors),
+            "historical_patent_anchors": list(self.historical_patent_anchors),
         }
 
 

@@ -26,14 +26,20 @@ core/vault_db.py (SQLite WAL 持久层)
 | `patent_editions` | `edition_id` | 公开版/实审修订版正文、半开生效窗 `[effective_from, effective_until)`、状态、`lock_version`、SHA-256 摘要 |
 | `examiner_acl_grants` | `grant_id` | 审查员唯一授权记录：审查部组、最高可阅密级、IPC 许可前缀列表、有效标志与乐观锁 `lock_version` |
 | `invalidation_tombstones` | `tombstone_id` | 记录每次版本注册、修订、作废及 ACL 撤回的审计墓碑与对应 epoch |
-| `retrieval_cache` | `cache_key` | 按 `examiner_id + query_hash + acl_epoch + version_epoch + config_digest` 存储检索快照 |
+| `retrieval_cache` | `cache_key` | 按 `examiner_id + query_hash + acl_epoch + version_epoch + config_digest` 存储检索快照；锚点案号范围 `scope_doc_ids` 并入缓存键，防止跨案缓存顶替 |
 | `tribunal_docket` | `receipt_id` | 持久化每轮审查提问的改写文本、ACL 拦截清单、引用 Offset 列表、校准置信度与答复状态 |
+| `anchor_dismissal_ledger` | `ledger_id` | 持久化多轮对话中被舍弃的历史/显式专利锚点：申请号、锚点来源（显式/历史）、解析案号、舍弃处置、原因码、当时 `acl_epoch`/`version_epoch`、乐观锁版本与版本状态 |
 
 ## 3. 跨模块状态传播协议
 
 1. **ACL 权限撤回/变更**：`acl_pre_filter` 校验 `expected_lock_version` -> 原子更新 `examiner_acl_grants` 并将 `lock_version + 1` -> 递增 `acl_epoch` -> 写入 `ACL_GRANT` 墓碑 -> 清除该审查员旧 epoch 的 `retrieval_cache`。
 2. **专利版本失效/修订**：`version_invalidator` 校验生效窗无重叠与 `expected_lock_version` -> 原子更新 `patent_editions` -> 递增 `version_epoch` -> 写入 `EDITION_*` 墓碑 -> 清除旧 `version_epoch` 的 `retrieval_cache`。
 3. **检索阶段二次防御**：`hybrid_locator` 在读取缓存时，不仅检查缓存行 `(acl_epoch, version_epoch)` 是否与当前数据库一致，还检查缓存命中片段的 `doc_id` 与 `edition_id` 是否全部位于当次实时 ACL 许可且生效的版本集合中；若出现任意偏差，立即标记 `cache_status="STALE_REJECTED"`，删除陈旧缓存并重新检索计算。
+4. **多轮锚点实时核验（问答入口）**：`turn_rewriter` 只把专利号锚点按来源拆分为 `explicit_patent_anchors`（当前问题显式给出）与 `historical_patent_anchors`（历史对话沿用），**不**将历史锚点注入改写查询；`rag_tribunal` 的 `anchor_guard` 在每轮检索前对锚点逐一执行实时 ACL 与生效版本核验：
+   - 不可见（密级/部组/IPC 不通过、审查员停权）或版本已撤回/失效/被替代的锚点立即失效，从改写查询与检索提示中剔除其申请号，禁止任何不可见内容外泄，且禁止以相邻专利顶替；
+   - 当前问题仍能锁定可查阅现行对象时，将检索 `scope_doc_ids` 限定到该案，照常返回带字符级 Offset 的溯源答复（现行版本为准）；
+   - 落不回任何可查阅对象时，返回 `REFUSED_*_NEEDS_CASE_NUMBER`，答复文本明确要求补充案号且 `citations` 与 `hits` 均为空；
+   - 每个被舍弃的旧锚点写入 `anchor_dismissal_ledger`，记录舍弃原因、当时 `acl_epoch`/`version_epoch`、乐观锁版本与版本状态，回执 `dismissed_anchors` 同步携带，经问答入口与 `GET /api/anchor-ledger` 验收。
 
 ## 4. 关键算法与数学约束
 
@@ -52,6 +58,7 @@ core/vault_db.py (SQLite WAL 持久层)
 | `GET` | `/api/audit` | 返回台账合规统计摘要（拒答率、缓存命中/陈旧拦截数、Offset 核验通过率） |
 | `GET` | `/api/editions` | 返回所有专利版本元数据与当前乐观锁版本号 |
 | `GET` | `/api/tombstones` | 返回版本与权限失效墓碑流水 |
+| `GET` | `/api/anchor-ledger` | 返回被舍弃对话锚点流水（可按 `session_id`/`receipt_id` 过滤），含当时权限与版本状态 |
 | `POST` | `/api/ask` | 单条多轮审查提问与溯源答复 |
 | `POST` | `/api/ask/batch` | 批量多轮审查提问（严格保证与单条调用一致） |
 | `POST` | `/api/editions/register` | 注册新专利版本（生效窗重叠返回 `409 WINDOW_OVERLAP_CONFLICT`） |

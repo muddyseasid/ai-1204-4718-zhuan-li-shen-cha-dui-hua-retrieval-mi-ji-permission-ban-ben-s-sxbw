@@ -49,8 +49,15 @@ class HybridLocatorService:
         version_epoch: int,
         config_digest: str,
         as_of: str,
+        scope_doc_ids: tuple[str, ...] = (),
     ) -> str:
-        raw = f"{examiner_id}|{query_hash}|{acl_epoch}|{version_epoch}|{config_digest}|{as_of}"
+        # Anchor scoping is part of the cache key so two identical prompts locked onto different
+        # case numbers can never share (or substitute) cached evidence across patents.
+        scope_part = ",".join(sorted(scope_doc_ids))
+        raw = (
+            f"{examiner_id}|{query_hash}|{acl_epoch}|{version_epoch}|"
+            f"{config_digest}|{as_of}|scope={scope_part}"
+        )
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
     def locate_single(
@@ -82,9 +89,35 @@ class HybridLocatorService:
                 blocked_edition_ids=(),
             )
 
+        # Anchor scoping: when a validated dialogue anchor locks the turn onto specific case
+        # numbers, retrieval is confined to those documents so neighboring patents can never
+        # substitute for a withdrawn/downgraded anchor.
+        scope_doc_ids = tuple(request.scope_doc_ids)
+        permitted_doc_ids = acl_decision.permitted_doc_ids
+        if scope_doc_ids:
+            scope_set = set(scope_doc_ids)
+            permitted_doc_ids = tuple(
+                doc_id for doc_id in permitted_doc_ids if doc_id in scope_set
+            )
+        if not permitted_doc_ids:
+            return HybridSearchResult(
+                examiner_id=request.examiner_id,
+                query_text=request.query_text,
+                status_code="ANCHOR_SCOPE_EMPTY",
+                cache_status="BYPASSED_ANCHOR_SCOPE",
+                acl_epoch=acl_epoch,
+                version_epoch=version_epoch,
+                permitted_doc_count=0,
+                active_edition_count=0,
+                candidate_chunk_count=0,
+                hits=(),
+                denied_doc_ids=denied_doc_ids,
+                blocked_edition_ids=(),
+            )
+
         # Step 2: Live edition resolution & interception of withdrawn/expired editions
         edition_snapshot = self.version_service.resolve_active_editions(
-            permitted_doc_ids=acl_decision.permitted_doc_ids,
+            permitted_doc_ids=permitted_doc_ids,
             as_of=request.as_of,
         )
         blocked_edition_ids = tuple(blk.edition_id for blk in edition_snapshot.blocked_editions)
@@ -118,6 +151,7 @@ class HybridLocatorService:
             version_epoch,
             cfg_digest,
             request.as_of,
+            scope_doc_ids,
         )
 
         if request.use_cache:
@@ -153,7 +187,7 @@ class HybridLocatorService:
                         cache_status="HIT",
                         acl_epoch=acl_epoch,
                         version_epoch=version_epoch,
-                        permitted_doc_count=len(acl_decision.permitted_doc_ids),
+                        permitted_doc_count=len(permitted_doc_ids),
                         active_edition_count=len(edition_snapshot.active_editions),
                         candidate_chunk_count=int(payload.get("candidate_chunk_count", 0)),
                         hits=tuple(cached_hits),
@@ -212,7 +246,7 @@ class HybridLocatorService:
             cache_status=cache_status,
             acl_epoch=acl_epoch,
             version_epoch=version_epoch,
-            permitted_doc_count=len(acl_decision.permitted_doc_ids),
+            permitted_doc_count=len(permitted_doc_ids),
             active_edition_count=len(edition_snapshot.active_editions),
             candidate_chunk_count=len(candidate_chunks),
             hits=hits,

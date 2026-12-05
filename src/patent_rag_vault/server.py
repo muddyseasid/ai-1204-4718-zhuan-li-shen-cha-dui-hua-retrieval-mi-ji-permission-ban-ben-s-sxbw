@@ -9,7 +9,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from patent_rag_vault.acl_pre_filter.contracts import AclOptimisticLockError
 from patent_rag_vault.core.vault_db import VaultDB, utc_now_iso
@@ -27,6 +27,7 @@ ROUTE_MANIFEST: list[dict[str, str]] = [
     {"method": "GET", "path": "/api/audit", "summary": "Tribunal docket compliance audit summary"},
     {"method": "GET", "path": "/api/editions", "summary": "List stored patent editions and lock versions"},
     {"method": "GET", "path": "/api/tombstones", "summary": "List edition and ACL invalidation tombstones"},
+    {"method": "GET", "path": "/api/anchor-ledger", "summary": "List discarded dialogue anchors with live ACL/version state"},
     {"method": "POST", "path": "/api/ask", "summary": "Execute single-turn or multi-turn patent RAG query"},
     {"method": "POST", "path": "/api/ask/batch", "summary": "Execute batch patent RAG queries with invariant ranking"},
     {"method": "POST", "path": "/api/editions/register", "summary": "Register new patent edition with overlap guard"},
@@ -97,6 +98,16 @@ def dispatch_request(
 
     if verb == "GET" and path == "/api/tombstones":
         return HTTPStatus.OK, {"tombstones": tribunal.vault_db.list_tombstones()}
+
+    if verb == "GET" and path == "/api/anchor-ledger":
+        params = parse_qs(urlparse(raw_path).query)
+        session_id = unquote(params["session_id"][0]) if params.get("session_id") else None
+        receipt_id = unquote(params["receipt_id"][0]) if params.get("receipt_id") else None
+        entries = tribunal.vault_db.list_anchor_dismissals(
+            receipt_id=receipt_id,
+            session_id=session_id,
+        )
+        return HTTPStatus.OK, {"count": len(entries), "anchor_dismissals": entries}
 
     try:
         if verb == "POST" and path == "/api/ask":

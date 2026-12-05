@@ -181,12 +181,32 @@ class VaultDB:
                     created_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS anchor_dismissal_ledger (
+                    ledger_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    receipt_id TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    examiner_id TEXT NOT NULL,
+                    anchor_application_no TEXT NOT NULL,
+                    anchor_origin TEXT NOT NULL,
+                    resolved_doc_id TEXT NOT NULL DEFAULT '',
+                    disposition TEXT NOT NULL,
+                    reason_code TEXT NOT NULL,
+                    reason_detail TEXT NOT NULL,
+                    acl_epoch INTEGER NOT NULL,
+                    version_epoch INTEGER NOT NULL,
+                    lock_version INTEGER NOT NULL DEFAULT 0,
+                    edition_status TEXT NOT NULL DEFAULT '',
+                    recorded_at TEXT NOT NULL
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_editions_doc_status
                     ON patent_editions(doc_id, status);
                 CREATE INDEX IF NOT EXISTS idx_cache_lookup
                     ON retrieval_cache(examiner_id, query_hash, config_digest);
                 CREATE INDEX IF NOT EXISTS idx_tombstones_target
                     ON invalidation_tombstones(target_type, target_id);
+                CREATE INDEX IF NOT EXISTS idx_anchor_ledger_receipt
+                    ON anchor_dismissal_ledger(receipt_id);
                 """
             )
             now = utc_now_iso()
@@ -270,6 +290,15 @@ class VaultDB:
                 "SELECT * FROM patent_documents ORDER BY doc_id ASC"
             ).fetchall()
             return [dict(row) for row in rows]
+
+    def get_document_by_application_no(self, application_no: str) -> dict[str, Any] | None:
+        """Resolve a patent application number (dialogue anchor) to its stored document row."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM patent_documents WHERE application_no = ?",
+                (application_no,),
+            ).fetchone()
+            return dict(row) if row else None
 
     def get_document(self, doc_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -717,6 +746,75 @@ class VaultDB:
                 item["payload"] = json.loads(item["payload_json"])
                 results.append(item)
             return results
+
+    def record_anchor_dismissal(
+        self,
+        *,
+        receipt_id: str,
+        session_id: str,
+        examiner_id: str,
+        anchor_application_no: str,
+        anchor_origin: str,
+        resolved_doc_id: str,
+        disposition: str,
+        reason_code: str,
+        reason_detail: str,
+        acl_epoch: int,
+        version_epoch: int,
+        lock_version: int,
+        edition_status: str,
+    ) -> int:
+        """Persist one discarded/invalidated dialogue anchor with live permission/version state."""
+        now = utc_now_iso()
+        with self._lock:
+            cursor = self._conn.execute(
+                """
+                INSERT INTO anchor_dismissal_ledger(
+                    receipt_id, session_id, examiner_id, anchor_application_no, anchor_origin,
+                    resolved_doc_id, disposition, reason_code, reason_detail,
+                    acl_epoch, version_epoch, lock_version, edition_status, recorded_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    receipt_id,
+                    session_id,
+                    examiner_id,
+                    anchor_application_no,
+                    anchor_origin,
+                    resolved_doc_id,
+                    disposition,
+                    reason_code,
+                    reason_detail,
+                    int(acl_epoch),
+                    int(version_epoch),
+                    int(lock_version),
+                    edition_status,
+                    now,
+                ),
+            )
+            return int(cursor.lastrowid or 0)
+
+    def list_anchor_dismissals(
+        self,
+        receipt_id: str | None = None,
+        session_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List anchor dismissal ledger entries, optionally filtered by receipt or session."""
+        with self._lock:
+            clauses: list[str] = []
+            params: list[Any] = []
+            if receipt_id is not None:
+                clauses.append("receipt_id = ?")
+                params.append(receipt_id)
+            if session_id is not None:
+                clauses.append("session_id = ?")
+                params.append(session_id)
+            where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+            rows = self._conn.execute(
+                f"SELECT * FROM anchor_dismissal_ledger{where} ORDER BY ledger_id ASC",
+                params,
+            ).fetchall()
+            return [dict(row) for row in rows]
 
     def seed_from_baseline_file(self, baseline_path: str | Path) -> dict[str, int]:
         """Seed patent documents, editions, and examiner grants from a JSON fixture."""
